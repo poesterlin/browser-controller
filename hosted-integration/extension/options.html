@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser Controller</title>
+<style>
+  body { font: 14px system-ui, sans-serif; max-width: 40rem; margin: 24px; }
+  textarea, input[type=url] { box-sizing: border-box; width: 100%; margin: 8px 0; }
+  button { padding: 6px 12px; margin-right: 8px; }
+  #result { display: block; margin-top: 10px; color: #444; }
+  section { margin: 24px 0; }
+  h2 { font-size: 1.1rem; margin: 0 0 8px; }
+  .hint { color: #555; font-size: 13px; }
+</style>
+<h1>Browser Controller</h1>
+
+<section>
+  <h2>Pairing</h2>
+  <p class="hint">Local: run <code>browserctl extension pair</code>. Hosted: open the pair URL from your agent session, or paste the manual string below.</p>
+  <label>Pairing information<br>
+    <textarea id="pairing" rows="4" placeholder="browser-controller://pair?endpoint=..."></textarea>
+  </label>
+  <button id="pair">Pair this tab</button>
+</section>
+
+<section>
+  <h2>Hosted broker (optional)</h2>
+  <p class="hint">Leave empty for local loopback. Set a <code>wss://</code> URL when connecting through your company proxy. Pairing still selects the control tab explicitly.</p>
+  <label>Default broker WebSocket URL<br>
+    <input id="broker" type="url" placeholder="wss://proxy.example.com/browser/v1/extension" autocomplete="off">
+  </label>
+  <button id="save-broker">Save broker URL</button>
+</section>
+
+<output id="result"></output>
+<script type="module" src="options.js"></script>

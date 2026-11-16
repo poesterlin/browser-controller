@@ -1924,6 +1924,12 @@ async function connect(values) {
             .executeScript({
               target: { tabId: state.pairingTabId },
               func: () => {
+                // The current pairing page renders its own "paired" state.
+                if (document.body.dataset.state !== undefined) {
+                  window.postMessage({ type: 'browser-controller-paired' }, window.location.origin);
+                  return;
+                }
+                // Fallback for an older supervisor serving the plain page.
                 document.body.innerHTML =
                   '<h1>Browser Controller</h1><p>Paired! This tab is the browser-control tab: browserctl will drive it (e.g. navigate it to a URL). Leave it open — closing it ends the session.</p>';
               },

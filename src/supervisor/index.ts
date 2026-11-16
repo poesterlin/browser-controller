@@ -1,3 +1,4 @@
+import { pairingPageHtml } from './pairing-page.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer, type Server } from 'node:http';
 import { randomUUID, randomBytes } from 'node:crypto';
@@ -66,9 +67,7 @@ export class Supervisor {
     this.http = createServer((req, res) => {
       if (req.url?.startsWith('/pair')) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        res.end(
-          `<!doctype html><meta charset="utf-8"><title>Browser Controller pairing</title><h1>Browser Controller</h1><p>Pairing extension&hellip;</p><script>window.postMessage({type:'browser-controller-pair',endpoint:${JSON.stringify(`ws://127.0.0.1:${port}`)},code:new URLSearchParams(location.search).get('code'),adapterId:new URLSearchParams(location.search).get('adapter')},'*');</script>`,
-        );
+        res.end(pairingPageHtml(port));
       } else {
         res.writeHead(404);
         res.end();

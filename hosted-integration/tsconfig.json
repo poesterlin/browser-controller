@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "outDir": "dist",
+    "rootDir": ".",
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node", "bun-types"],
+    "declaration": true
+  },
+  "include": [
+    "protocol/**/*.ts",
+    "adapter/**/*.ts",
+    "broker/**/*.ts",
+    "session.ts",
+    "dom-diff.ts",
+    "extension-endpoint.ts"
+  ],
+  "exclude": ["**/*.test.ts", "dist", "extension"]
+}
