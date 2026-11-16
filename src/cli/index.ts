@@ -504,7 +504,11 @@ function browserCommand(pairing: boolean): Command {
         windowFocused: args.includes('--window-focused'),
       };
     case 'evaluate':
-      return { type: 'evaluate', session, expression: value('--expression') ?? '' };
+      return {
+        type: 'evaluate',
+        session,
+        expression: value('--expression') ?? (args[1] !== undefined && !args[1].startsWith('-') ? args[1] : ''),
+      };
     case 'close':
       return { type: 'close', session, reason: value('--reason') };
     default:
@@ -533,7 +537,7 @@ function usage(topic?: string) {
     activate: `usage: ${invocation} activate [--json]\n\nBrings only the explicitly paired tab and its window to the foreground.`,
     device: `usage: ${invocation} device WIDTHxHEIGHT [--mobile] [--session ID] [--json]\n       ${invocation} device --clear [--session ID] [--json]\n\nEmulates a device viewport for every command on this session — navigate, dom, click, screenshot, scrollgif, and scrape all render at the emulated size with working media queries. Chrome keeps the emulated viewport only while its debugger stays attached, so the extension holds that attachment until 'device --clear', the session closes, or the infobar is dismissed. Example: ${invocation} device 390x844 --mobile`,
     wait: `usage: ${invocation} wait (LOCATOR | --url URL | --title TEXT | --evaluate EXPR) [--state visible|attached|hidden] [--count N | --value VALUE | --changes] [--timeout MS] [--session ID] [--json]\n\n${locator}\n\nLocator waits can require an exact match count, an exact field/text value, or a change from the value observed when waiting began. URL waits are exact; title matching is partial; evaluate expressions are polled until truthy.\n\nExamples:\n  ${invocation} wait --selector '.result' --count 3\n  ${invocation} wait --label Status --value Complete\n  ${invocation} wait --role log --changes\n  ${invocation} wait --evaluate "document.querySelectorAll('[class*=markdown]').length > 0" --timeout 20000`,
-    evaluate: `usage: ${invocation} evaluate --expression JAVASCRIPT [--session ID] [--json]`,
+    evaluate: `usage: ${invocation} evaluate (--expression JAVASCRIPT | JAVASCRIPT) [--session ID] [--json]\n\nThe expression may also be passed as the first positional argument. Results are JSON; a bare statement block returns null, so wrap multi-step code in an IIFE: (()=>{ ...; return value })()`,
     screenshot: `usage: ${invocation} screenshot [--full-page | --selector CSS] [--wait-for-active MS] [--output FILE.png] [--session ID] [--json]`,
     scrape: `usage: ${invocation} scrape [URL] [--output FILE.zip] [--max-routes N] [--max-bytes N] [--max-duration MS] [--timeout MS] [--dedicated-window] [--session ID] [--json]\n\nCaptures same-origin routes as rendered MHTML plus one full-page stitched PNG per route. --dedicated-window moves only the paired tab into a new non-focused window so it remains active there. Defaults: 20 routes, 50 MB, and 120 seconds; hard limits: 50 routes, 100 MB, and 10 minutes.`,
     scrollgif: `usage: ${invocation} scrollgif [--output FILE] [--format gif|video] [--fps N] (--step PX | --duration-ms MS) [--selector CSS] [--max-width N] [--settle-ms MS] [--hold-ms MS] [--loop N] [--max-frames N] [--dither] [--dedicated-window] [--wait-for-active MS] [--session ID] [--json]\n\nRecords the paired tab scrolling smoothly from top to bottom. By default the frames are full-color JPEGs converted into a video in this CLI (MP4 via ffmpeg when available, otherwise a motion-JPEG AVI); --format gif encodes an animated GIF with per-frame median-cut palettes instead. Every frame scrolls a small step, waits for the paint (and viewport images) to settle, and is captured before the next step, so output is smooth rather than fast. The bottom is re-measured while scrolling, so lazy-loaded content that grows the page is still recorded to the end. The scroll eases in with light acceleration capped at +30% of base speed, and the first and last frames hold for a pause at the top and bottom. Defaults: fps 25, step = viewport height / 48 (min 8px), --max-width 1200 (0 disables downscaling), --settle-ms 100, --hold-ms 800, loop forever (gif), no dithering (--dither enables Floyd–Steinberg dithering for gif photos). --duration-ms sets the animation length instead of the step. --selector records a scrollable container instead of the page. Use --dedicated-window when the paired tab cannot stay active; the dedicated window keeps the original window's size. Example: ${invocation} scrollgif --output article.mp4 --fps 25`,
@@ -701,6 +705,9 @@ async function main() {
           pairingPage.search = new URLSearchParams({ code: pair.code, adapter: pair.adapterId }).toString();
           console.error('Opening the Browser Controller pairing page; waiting for the extension…');
           console.error(`If it does not open, visit: ${pairingPage}`);
+          console.error(
+            'Needs the Browser Controller extension installed and enabled in the browser that opens (check chrome://extensions, and that site access allows 127.0.0.1). Verify afterwards with: browserctl status',
+          );
           console.error(
             `Manual extension-popup fallback: browser-controller://pair?${new URLSearchParams({ endpoint: pair.endpoint, code: pair.code, adapter: pair.adapterId })}`,
           );
@@ -888,6 +895,19 @@ async function main() {
   });
 }
 
+function errorHint(code: string): string | undefined {
+  const hints: Record<string, string> = {
+    paired_tab_inactive: "recordings (scrollgif) need the paired tab in front. Run 'browserctl activate' first, or pass --wait-for-active MS. Plain screenshots no longer need this.",
+    ambiguous_locator: 'the locator matched several elements. Narrow it with --within-selector/--within-role, a more specific --name, or pick one with --nth N (0-based).',
+    ambiguous_scope: 'the --within-* scope matched several elements. Make the scope more specific.',
+    element_not_found: "no element matched. Check the page with 'browserctl dom', wait for it with 'browserctl wait', or confirm you are on the right route.",
+    invalid_selector: "the --selector is not valid CSS (Playwright syntax such as '>> nth=0' or ':has-text()' is not supported). Use plain CSS and --nth N.",
+    adapter_unavailable: "the extension is not connected. Run 'browserctl status', then 'browserctl extension pair'.",
+    control_tab_unavailable: "no paired control tab. Run 'browserctl extension pair' and select the tab to control.",
+  };
+  return hints[code];
+}
+
 if (command === '--internal-supervisor') {
   const { Supervisor } = await import('../supervisor/index.js');
   const supervisor = new Supervisor(Number(process.env.BROWSER_CONTROLLER_PORT ?? 47921));
@@ -898,7 +918,11 @@ if (command === '--internal-supervisor') {
     const code = error instanceof CliError ? error.code : 'cli_error';
     if (jsonOutput)
       console.error(JSON.stringify({ ok: false, error: { code, message: error.message, ...(error instanceof CliError && error.details !== undefined ? { details: error.details } : {}) } }));
-    else console.error(`Error [${code}]: ${error.message}`);
+    else {
+      console.error(`Error [${code}]: ${error.message}`);
+      const hint = errorHint(code);
+      if (hint) console.error(`Hint: ${hint}`);
+    }
     process.exitCode = 1;
   });
 }

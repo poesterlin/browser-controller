@@ -5,6 +5,7 @@ import { createScrapeArchive } from './scrape-archive.js';
 import { GifEncoder } from './gif.js';
 import { easedScrollPositions } from './scroll-easing.js';
 import { artifactChunks } from './artifact-chunks.js';
+import { markControlled, clearControlled } from './agent-marker.js';
 
 const state = {
   socket: null,
@@ -45,6 +46,63 @@ async function withDebugger(tabId, operation) {
       if (state.debuggerTabId === tabId) state.debuggerTabId = null;
     }
   }
+}
+
+// Screenshot of the paired tab over the debugger. Unlike captureVisibleTab this
+// is bound to one tab, so it cannot capture a different tab and does not need
+// the paired tab to be active or its window focused.
+async function captureBackgroundTab(tabId, message) {
+  try {
+    return await captureBackgroundTabOnce(tabId, message);
+  } catch (error) {
+    if (!/detached|not attached|target closed/i.test(String(error?.message ?? error))) throw error;
+    // Chromium drops the attachment when the tab is re-parented or swaps
+    // processes. Forget it, let the tab settle, and attach once more.
+    if (state.debuggerTabId === tabId) state.debuggerTabId = null;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    try {
+      return await captureBackgroundTabOnce(tabId, message);
+    } catch (retryError) {
+      const detach = state.lastDetach?.tabId === tabId ? state.lastDetach : null;
+      const why = detach ? ` (detach reason: ${detach.reason}, ${Date.now() - detach.at}ms ago)` : '';
+      throw new Error(
+        `${String(retryError?.message ?? retryError)}${why}. Try running 'browserctl activate' to bring the paired tab to the front, then retry.`,
+      );
+    }
+  }
+}
+
+async function captureBackgroundTabOnce(tabId, message) {
+  return withTimeout(
+    withDebugger(tabId, async (send) => {
+      await send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      const params = { format: 'png' };
+      if (message.selector) {
+        const probe = await send('Runtime.evaluate', {
+          expression: `(() => { try { const e = document.querySelector(${JSON.stringify(message.selector)}); if (!e) return null; const r = e.getBoundingClientRect(); return JSON.stringify({ x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }); } catch { return null; } })()`,
+          returnByValue: true,
+        });
+        if (!probe.result?.value) throw new Error('element_not_found');
+        params.captureBeyondViewport = true;
+        params.clip = { ...JSON.parse(probe.result.value), scale: 1 };
+      } else if (message.fullPage) {
+        const metrics = await send('Page.getLayoutMetrics');
+        const size = metrics.cssContentSize ?? metrics.contentSize;
+        params.captureBeyondViewport = true;
+        // Chromium cannot rasterize taller than 16384px in one capture.
+        params.clip = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.min(Math.ceil(size.height), 16384), scale: 1 };
+      } else if (state.device) {
+        params.clip = { x: 0, y: 0, width: state.device.width, height: state.device.height, scale: 1 };
+      }
+      const shot = await send('Page.captureScreenshot', params);
+      const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${shot.data}`)).blob());
+      const sized = { data: shot.data, mimeType: 'image/png', width: bitmap.width, height: bitmap.height };
+      bitmap.close();
+      return sized;
+    }),
+    20_000,
+    'screenshot_timeout: the paired tab did not render in the background; run browserctl activate and retry',
+  );
 }
 
 function resetDeviceEmulation() {
@@ -293,7 +351,13 @@ async function page(tabId, message) {
       const findAll = (target, root = document) => {
         if (!target) return [];
         const candidates = [...(root instanceof Element ? [root] : []), ...root.querySelectorAll('*')];
-        if (target.by === 'css') return candidates.filter((candidate) => candidate.matches(target.value));
+        if (target.by === 'css') {
+          try {
+            return candidates.filter((candidate) => candidate.matches(target.value));
+          } catch {
+            throw new Error(`invalid_selector: ${target.value}`);
+          }
+        }
         if (target.by === 'label') {
           const label = [...root.querySelectorAll('label')].find((candidate) =>
             matches(candidate.textContent, target.value, target.exact),
@@ -1611,11 +1675,12 @@ async function execute(message) {
         if (activeWait.action !== 'matched') throw new Error('paired_control_tab_not_active');
       }
       const [activeTab] = await chrome.tabs.query({ active: true, windowId: controlTab.windowId });
-      if (activeTab?.id !== state.tabId)
-        throw new Error(
-          'paired_control_tab_not_active: refusing to capture a different active tab',
-        );
-      if (message.fullPage || message.selector) {
+      if (activeTab?.id !== state.tabId) {
+        // captureVisibleTab would photograph whichever tab is in front, so it is
+        // never used here. Page.captureScreenshot targets exactly the paired tab
+        // and works while it is in the background.
+        result = await captureBackgroundTab(state.tabId, message);
+      } else if (message.fullPage || message.selector) {
         result = await stitchedScreenshot(state.tabId, controlTab.windowId, message.selector);
       } else if (state.device) {
         // With device emulation the compositor can fail to paint scrolled-in
@@ -1646,6 +1711,7 @@ async function execute(message) {
       }
     } else if (message.type === 'close') {
       state.session = null;
+      void clearControlled(state.tabId);
       if (state.debuggerTabId != null)
         await chrome.debugger.detach({ tabId: state.debuggerTabId }).catch(() => {});
       resetDeviceEmulation();
@@ -1664,7 +1730,9 @@ async function execute(message) {
       reply: message.id,
       ok: false,
       error: {
-        code: description.includes('element_not_found')
+        code: description.includes('invalid_selector')
+          ? 'invalid_selector'
+          : description.includes('element_not_found')
           ? 'element_not_found'
           : description.includes('ambiguous_locator')
             ? 'ambiguous_locator'
@@ -1750,6 +1818,9 @@ async function handle(message, socket) {
     state.session = message.session;
     state.tabId = controlTab.id;
     chrome.storage.session.set({ tabId: state.tabId }).catch(() => {});
+    // Grouping moves the tab, which can detach a debugger attached at the same
+    // time. Finish it (it never throws) before the session accepts commands.
+    await markControlled(controlTab.id);
     if (socket.readyState === WebSocket.OPEN)
       socket.send(
         JSON.stringify({
@@ -1868,6 +1939,7 @@ async function connect(values) {
     state.ping = null;
     if (state.socket === socket) {
       state.socket = null;
+      void clearControlled(state.tabId);
     }
     scheduleReconnect();
   };
@@ -1877,6 +1949,7 @@ async function connect(values) {
 }
 
 function resetNativeState() {
+  void clearControlled(state.tabId ?? state.controlTabId);
   state.controlTabId = null;
   state.pairingTabId = null;
   state.tabId = null;
@@ -1893,7 +1966,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // The debugger attachment (and with it the device emulation) is lost when the
 // user closes the infobar or opens DevTools on the tab.
-chrome.debugger.onDetach.addListener((source) => {
+chrome.debugger.onDetach.addListener((source, reason) => {
+  // Remember why Chrome detached (target_closed, canceled_by_user,
+  // replaced_with_devtools, ...) so capture errors can report it.
+  state.lastDetach = { tabId: source?.tabId, reason, at: Date.now() };
   if (source?.tabId === state.debuggerTabId) resetDeviceEmulation();
 });
 

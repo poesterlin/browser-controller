@@ -62,6 +62,54 @@ describe('CLI transport', () => {
     );
   });
 
+  test('accepts a positional evaluate expression and prints a hint for known errors', async () => {
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'browserctl-cli-test-'));
+    const runtime = path.join(temp, 'browser-controller');
+    await fs.mkdir(runtime, { recursive: true });
+    const http = await listeningServer();
+    const server = new WebSocketServer({ server: http });
+    cleanups.push(
+      () => new Promise<void>((resolve) => server.close(() => http.close(() => resolve()))),
+      () => fs.rm(temp, { recursive: true, force: true }),
+    );
+    const address = http.address();
+    if (!address || typeof address === 'string') throw new Error('missing test server address');
+    await fs.writeFile(
+      path.join(runtime, 'connection.json'),
+      JSON.stringify({ url: `ws://127.0.0.1:${address.port}`, pid: process.pid, token: 'a'.repeat(64), version: 1 }),
+    );
+    let received: any;
+    server.on('connection', (socket) => {
+      socket.on('message', (raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.kind === 'hello')
+          socket.send(JSON.stringify({ version: 1, id: message.id, ok: true, result: {} }));
+        else if (message.kind === 'command') {
+          received = message.command;
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              id: message.id,
+              ok: false,
+              error: { code: 'invalid_selector', message: 'invalid_selector: a >> b' },
+            }),
+          );
+        }
+      });
+    });
+    const child = spawn(process.execPath, [path.join(import.meta.dir, 'index.ts'), 'evaluate', '1+1'], {
+      env: { ...process.env, XDG_RUNTIME_DIR: temp },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    await new Promise((resolve) => child.once('close', resolve));
+    expect(received?.type).toBe('evaluate');
+    expect(received?.expression).toBe('1+1');
+    expect(stderr).toContain('Error [invalid_selector]');
+    expect(stderr).toContain('Hint:');
+  });
+
   test('sends one semantic-locator command for one invocation', async () => {
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'browserctl-cli-test-'));
     const runtime = path.join(temp, 'browser-controller');
